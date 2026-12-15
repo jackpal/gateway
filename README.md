@@ -63,7 +63,6 @@ func main() {
 
 Other platforms return an error.
 
-Pull requests for other OSs happily considered!
 
 ## Versions
 
@@ -86,7 +85,7 @@ Pull requests for other OSs happily considered!
 
 + Fix metric parsing in localized Windows versions (e.g., Spanish).
 + Standardize test file naming (use `_test.go` suffix).
-+ Update dependencies and Go version to 1.26.2.
++ Update dependencies and Go version to 1.26.0.
 
 ### v1.1.1
 
