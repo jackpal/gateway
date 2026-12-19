@@ -1,5 +1,3 @@
-//go:generate tools/generate-tables.sh
-
 package gateway
 
 import (
