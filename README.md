@@ -66,6 +66,10 @@ Other platforms return an error.
 
 ## Versions
 
+### v1.2.3
+
++ Update `golang.org/x/net` dependency to v0.65.0 (clears OSV advisories GO-2026-7051 / CVE-2026-97044 and GO-2026-7052 / CVE-2026-97047; neither affects `x/net/route`).
+
 ### v1.2.2
 
 + Linux: fall back to Netlink (`RTM_GETROUTE`) when `/proc/net/route` or `/proc/net/ipv6_route` is unreadable (addresses #52).
