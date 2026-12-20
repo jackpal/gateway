@@ -10,16 +10,16 @@ type interfaceGetter interface {
 }
 
 // Concrete implementation of above interface
-type intefaceGetterImpl struct{}
+type interfaceGetterImpl struct{}
 
-func (*intefaceGetterImpl) InterfaceByName(name string) (*net.Interface, error) {
+func (*interfaceGetterImpl) InterfaceByName(name string) (*net.Interface, error) {
 	return net.InterfaceByName(name)
 }
 
-func (*intefaceGetterImpl) InterfaceByIndex(index int) (*net.Interface, error) {
+func (*interfaceGetterImpl) InterfaceByIndex(index int) (*net.Interface, error) {
 	return net.InterfaceByIndex(index)
 }
 
-func (*intefaceGetterImpl) Addrs(iface *net.Interface) ([]net.Addr, error) {
+func (*interfaceGetterImpl) Addrs(iface *net.Interface) ([]net.Addr, error) {
 	return iface.Addrs()
 }

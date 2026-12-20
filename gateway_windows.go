@@ -36,7 +36,7 @@ func discoverGatewayInterfaceOSSpecific() (ip net.IP, err error) {
 }
 
 func discoverGatewaysIPv6OSSpecific() (ips []net.IP, err error) {
-	routeCmd := exec.Command("route", "print", "-6", "::/0")
+	routeCmd := exec.Command("route", "print", "-6")
 	routeCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	output, err := routeCmd.CombinedOutput()
 	if err != nil {
@@ -47,7 +47,7 @@ func discoverGatewaysIPv6OSSpecific() (ips []net.IP, err error) {
 }
 
 func discoverGatewayInterfaceIPv6OSSpecific() (ip net.IP, err error) {
-	routeCmd := exec.Command("route", "print", "-6", "::/0")
+	routeCmd := exec.Command("route", "print", "-6")
 	routeCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	output, err := routeCmd.CombinedOutput()
 	if err != nil {

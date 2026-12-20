@@ -1,35 +1,40 @@
 package gateway
 
+import (
+	"encoding/binary"
+	"fmt"
+)
+
 const (
-	darwinBadRoute          = "darwinBadRoute"
-	darwinNoRoute           = "darwinNoRoute"
-	darwin                  = "darwin"
-	freeBSDBadRoute         = "freeBSDBadRoute"
-	freeBSDNoRoute          = "freeBSDNoRoute"
-	freeBSD                 = "freeBSD"
-	linuxNoRoute            = "linuxNoRoute"
-	linux                   = "linux"
-	linuxIPv6               = "linuxIPv6"
-	linuxIPv6NoRoute        = "linuxIPv6NoRoute"
+	darwinBadRoute           = "darwinBadRoute"
+	darwinNoRoute            = "darwinNoRoute"
+	darwin                   = "darwin"
+	freeBSDBadRoute          = "freeBSDBadRoute"
+	freeBSDNoRoute           = "freeBSDNoRoute"
+	freeBSD                  = "freeBSD"
+	linuxNoRoute             = "linuxNoRoute"
+	linux                    = "linux"
+	linuxIPv6                = "linuxIPv6"
+	linuxIPv6NoRoute         = "linuxIPv6NoRoute"
 	solarisIPv6WithInterface = "solarisIPv6WithInterface"
-	netBSDBadRoute          = "netBSDBadRoute"
-	netBSDNoRoute           = "netBSDNoRoute"
-	netBSD                  = "netBSD"
-	randomData              = "randomData"
-	solarisBadRoute         = "solarisBadRoute"
-	solarisNoInterface      = "solarisNoInterface"
-	solarisNoRoute          = "solarisNoRoute"
-	solaris                 = "solaris"
-	windowsBadRoute1        = "windowsBadRoute1"
-	windowsBadRoute2        = "windowsBadRoute2"
-	windowsLocalized2       = "windowsLocalized2"
-	windowsLocalized        = "windowsLocalized"
-	windowsMultipleGateways = "windowsMultipleGateways"
-	windowsNoDefaultRoute   = "windowsNoDefaultRoute"
-	windowsNoRoute          = "windowsNoRoute"
-	windows                 = "windows"
-	windowsIPv6             = "windowsIPv6"
-	windowsIPv6NoRoute      = "windowsIPv6NoRoute"
+	netBSDBadRoute           = "netBSDBadRoute"
+	netBSDNoRoute            = "netBSDNoRoute"
+	netBSD                   = "netBSD"
+	randomData               = "randomData"
+	solarisBadRoute          = "solarisBadRoute"
+	solarisNoInterface       = "solarisNoInterface"
+	solarisNoRoute           = "solarisNoRoute"
+	solaris                  = "solaris"
+	windowsBadRoute1         = "windowsBadRoute1"
+	windowsBadRoute2         = "windowsBadRoute2"
+	windowsLocalized2        = "windowsLocalized2"
+	windowsLocalized         = "windowsLocalized"
+	windowsMultipleGateways  = "windowsMultipleGateways"
+	windowsNoDefaultRoute    = "windowsNoDefaultRoute"
+	windowsNoRoute           = "windowsNoRoute"
+	windows                  = "windows"
+	windowsIPv6              = "windowsIPv6"
+	windowsIPv6NoRoute       = "windowsIPv6NoRoute"
 )
 
 var routeTables = map[string][]byte{
@@ -111,14 +116,14 @@ ff02::/16                         ::1                           UGRS        lo0
 Iface	Destination	Gateway	Flags	RefCnt	Use	Metric	Mask	MTU	Window	IRTT
 `),
 
-	linux: []byte(`
+	linux: []byte(fmt.Sprintf(`
 Iface	Destination	Gateway 	Flags	RefCnt	Use	Metric	Mask		MTU	Window	IRTT
 wlp4s0	0000FEA9	00000000	0001	0	0	1000	0000FFFF	0	0	0
 docker0	000011AC	00000000	0001	0	0	0	0000FFFF	0	0	0
 docker_gwbridge	000012AC	00000000	0001	0	0	0	0000FFFF	0	0	0
 wlp4s0	0008A8C0	00000000	0001	0	0	600	00FFFFFF	0	0	0
-wlp4s0	00000000	0108A8C0	0003	0	0	600	00000000	0	0	0
-`),
+wlp4s0	00000000	%08X	0003	0	0	600	00000000	0	0	0
+`, binary.NativeEndian.Uint32([]byte{192, 168, 8, 1}))),
 
 	netBSDBadRoute: []byte(`
 Routing tables

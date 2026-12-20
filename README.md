@@ -63,8 +63,21 @@ func main() {
 
 Other platforms return an error.
 
+### Notes & Limitations
+
+- **Error handling:** Use `errors.As` (not `errors.Is`) to match `*ErrNoGateway`, `*ErrCantParse`, `*ErrNotImplemented`, and `*ErrInvalidRouteFileFormat`.
+- **IPv6 zone IDs:** Functions return `net.IP`, which cannot carry an IPv6 zone ID; link-local gateways such as `fe80::1` omit their zone.
+- **Mobile & advanced routing:** `android` and `ios` compile using the `linux` and `darwin` files, but mobile sandboxes (Android 11+ SELinux, iOS) can restrict routing queries at runtime. Linux Netlink expands `RTA_MULTIPATH` (ECMP) routes, but does not decode `RTA_VIA` or resolve `RTA_NH_ID`-only nexthop objects (IPv6 falls back to `/proc/net/ipv6_route` when Netlink finds no route). Linux IPv4 `/proc/net/route` retains `0.0.0.0` for device-only defaults (per v1.0.8), while Netlink skips gateway-less routes.
+
 
 ## Versions
+
+### v1.2.5
+
++ Darwin/BSD: resolve `DiscoverInterface()` and `DiscoverInterfaceIPv6()` from `RouteMessage.Index` via `x/net/route` instead of invoking `netstat -rn`; filter out `RTF_HOST`, `RTF_REJECT`, `RTF_BLACKHOLE`, non-`RTF_UP`, cross-family gateways, `::`, and macOS `fe80::` `utun` placeholders; prefer unscoped routes over `RTF_IFSCOPE` on Darwin.
++ Linux: decode `/proc/net/route` using `binary.NativeEndian` (fixes big-endian architectures), filter `RTF_UP` / `!RTF_REJECT` / `*`, sort by metric, and deduplicate IPv4 gateways; prefer Netlink for IPv6 (with `/proc/net/ipv6_route` fallback when Netlink fails or returns `ErrNoGateway`), decode `RTA_MULTIPATH`, filter `rtm_src_len`, `rtm_tos`, and `RTNH_F_DEAD`, retry on `NLM_F_DUMP_INTR`, check `NLMSG_DONE` status, and preserve fallback errors via `%w` and `errors.Join`.
++ Windows: require `0.0.0.0` netmask on IPv4, handle localized multi-word `On-link` gateways safely across encodings, return `ErrNoGateway` for empty `None` tables, skip `On-link` in interface lookups, deduplicate IPv4 gateways, make IPv6 section parsing locale-independent (without aborting on `::` gateways or bleeding into `Persistent Routes:`), sort IPv6 by metric, strip `%zone` suffixes, drop the `::/0` argument from `route print -6`, and propagate `Addrs()` errors.
++ Solaris/Unix `netstat`: require `Routing Table: IPv6` for IPv6 parsers (returning `ErrNoGateway` when absent), reject wrong-family and `::` gateways, skip empty interface names, deduplicate results, support OpenBSD `Iface` header, add per-column bounds checks, and exclude `R`/`B` flags.
 
 ### v1.2.4
 

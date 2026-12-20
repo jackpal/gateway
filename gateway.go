@@ -51,7 +51,7 @@ func DiscoverGateway() (ip net.IP, err error) {
 }
 
 // DiscoverGateways is the OS independent function to get all gateways.
-// If err is nil, then ips is guarenteed to have at least one element.
+// If err is nil, then ips is guaranteed to have at least one element.
 func DiscoverGateways() (ips []net.IP, err error) {
 	return discoverGatewaysOSSpecific()
 }

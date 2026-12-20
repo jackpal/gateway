@@ -156,6 +156,98 @@ func TestParseLinuxNetlinkGatewayIPs(t *testing.T) {
 		}
 	})
 
+	t.Run("ignores source-specific default route (rtm_src_len != 0)", func(t *testing.T) {
+		msg := buildNetlinkRouteMsg(nlAFInet6, 0, rtTableMain, rtnUnicast,
+			attrBytes(rtaGateway, net.ParseIP("fe80::99").To16()),
+		)
+		msg[nlmsgHdrLen+2] = 64 // rtm_src_len = 64
+		rib := concatMsgs(msg, buildNetlinkCtrlMsg(nlmsgDone))
+		_, err := parseLinuxNetlinkIPv6GatewayIPs(rib)
+		var noGW *ErrNoGateway
+		if !errors.As(err, &noGW) {
+			t.Fatalf("got err=%v (%T), want *ErrNoGateway", err, err)
+		}
+	})
+
+	t.Run("ignores non-zero rtm_tos and RTNH_F_DEAD", func(t *testing.T) {
+		tosMsg := buildNetlinkRouteMsg(nlAFInet, 0, rtTableMain, rtnUnicast,
+			attrBytes(rtaGateway, net.IPv4(10, 99, 0, 1).To4()),
+			attrUint32(rtaPriority, 10),
+		)
+		tosMsg[nlmsgHdrLen+3] = 0x10 // rtm_tos
+
+		deadMsg := buildNetlinkRouteMsg(nlAFInet, 0, rtTableMain, rtnUnicast,
+			attrBytes(rtaGateway, net.IPv4(10, 88, 0, 1).To4()),
+			attrUint32(rtaPriority, 20),
+		)
+		binary.NativeEndian.PutUint32(deadMsg[nlmsgHdrLen+8:nlmsgHdrLen+12], rtnhFDead)
+
+		liveMsg := buildNetlinkRouteMsg(nlAFInet, 0, rtTableMain, rtnUnicast,
+			attrBytes(rtaGateway, net.IPv4(10, 1, 0, 1).To4()),
+			attrUint32(rtaPriority, 100),
+		)
+		rib := concatMsgs(tosMsg, deadMsg, liveMsg, buildNetlinkCtrlMsg(nlmsgDone))
+		ips, err := parseLinuxNetlinkGatewayIPs(rib)
+		if err != nil || len(ips) != 1 || ips[0].String() != "10.1.0.1" {
+			t.Fatalf("got %v, err=%v; want [10.1.0.1]", ips, err)
+		}
+	})
+
+	t.Run("decodes RTA_MULTIPATH, skips dead hop, inherits priority", func(t *testing.T) {
+		buildHop := func(flags uint8, ifindex int32, gw net.IP) []byte {
+			attrLen := rtAttrHdrLen + len(gw)
+			hopLen := rtnhHdrLen + nlAlign4(attrLen)
+			buf := make([]byte, nlAlign4(hopLen))
+			binary.NativeEndian.PutUint16(buf[0:2], uint16(hopLen))
+			buf[2] = flags
+			binary.NativeEndian.PutUint32(buf[4:8], uint32(ifindex))
+			binary.NativeEndian.PutUint16(buf[8:10], uint16(attrLen))
+			binary.NativeEndian.PutUint16(buf[10:12], rtaGateway)
+			copy(buf[12:], gw)
+			return buf
+		}
+		mpVal := concatMsgs(
+			buildHop(rtnhFDead, 9, net.ParseIP("fe80::dead").To16()),
+			buildHop(0, 2, net.ParseIP("fe80::1").To16()),
+			buildHop(0, 3, net.ParseIP("fe80::2").To16()),
+		)
+		mpMsg := buildNetlinkRouteMsg(nlAFInet6, 0, rtTableMain, rtnUnicast,
+			attrBytes(rtaMultipath, mpVal),
+			attrUint32(rtaPriority, 50), // after RTA_MULTIPATH
+		)
+		slowerMsg := buildNetlinkRouteMsg(nlAFInet6, 0, rtTableMain, rtnUnicast,
+			attrBytes(rtaGateway, net.ParseIP("fe80::9").To16()),
+			attrUint32(rtaPriority, 100),
+		)
+		rib := concatMsgs(slowerMsg, mpMsg, buildNetlinkCtrlMsg(nlmsgDone))
+		ips, err := parseLinuxNetlinkIPv6GatewayIPs(rib)
+		if err != nil || len(ips) != 3 || ips[0].String() != "fe80::1" || ips[1].String() != "fe80::2" || ips[2].String() != "fe80::9" {
+			t.Fatalf("got %v, err=%v; want [fe80::1 fe80::2 fe80::9]", ips, err)
+		}
+	})
+
+	t.Run("detects NLM_F_DUMP_INTR and non-zero NLMSG_DONE status", func(t *testing.T) {
+		msg := buildNetlinkRouteMsg(nlAFInet6, 0, rtTableMain, rtnUnicast,
+			attrBytes(rtaGateway, net.ParseIP("fe80::1").To16()),
+		)
+		doneIntr := buildNetlinkCtrlMsg(nlmsgDone)
+		binary.NativeEndian.PutUint16(doneIntr[6:8], nlmFDumpIntr)
+		_, err := parseLinuxNetlinkIPv6GatewayIPs(concatMsgs(msg, doneIntr))
+		if !errors.Is(err, errDumpInterrupted) {
+			t.Fatalf("got err=%v, want errDumpInterrupted", err)
+		}
+
+		doneErr := make([]byte, nlmsgHdrLen+4)
+		binary.NativeEndian.PutUint32(doneErr[0:4], uint32(len(doneErr)))
+		binary.NativeEndian.PutUint16(doneErr[4:6], nlmsgDone)
+		binary.NativeEndian.PutUint32(doneErr[nlmsgHdrLen:], uint32(^uint32(12)+1)) // -ENOMEM
+		_, err = parseLinuxNetlinkIPv6GatewayIPs(concatMsgs(msg, doneErr))
+		var cp *ErrCantParse
+		if !errors.As(err, &cp) {
+			t.Fatalf("got err=%v (%T), want *ErrCantParse", err, err)
+		}
+	})
+
 	t.Run("no default route returns ErrNoGateway", func(t *testing.T) {
 		for _, rib := range [][]byte{
 			nil,

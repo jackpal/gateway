@@ -10,13 +10,12 @@ import (
 	"cmp"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 )
 
 const (
@@ -41,8 +40,10 @@ type linuxRouteStruct struct {
 	// Name of interface
 	Iface string
 
-	// big-endian hex string
+	// host-endian hex string
 	Gateway string
+
+	metric uint64
 }
 
 type unixRouteStruct struct {
@@ -78,7 +79,7 @@ func discoverFields(output []byte) (int, netstatFields) {
 			d := fieldNum(fields, ns_destination, "Destination/Mask")
 			f := fieldNum(fields, ns_flags)
 			g := fieldNum(fields, ns_gateway)
-			n := fieldNum(fields, ns_netif, "If", ns_interface)
+			n := fieldNum(fields, ns_netif, "If", ns_interface, "Iface")
 			if d >= 0 && f >= 0 && g >= 0 && n >= 0 {
 				nf[ns_destination] = d
 				nf[ns_flags] = f
@@ -103,6 +104,10 @@ func flagsContain(flags string, flag ...string) bool {
 	}
 
 	return contain
+}
+
+func isIPv4(s string) bool {
+	return net.ParseIP(s).To4() != nil
 }
 
 func parseToWindowsRouteStruct(output []byte) ([]windowsRouteStruct, error) {
@@ -131,12 +136,20 @@ func parseToWindowsRouteStruct(output []byte) ([]windowsRouteStruct, error) {
 		metric  int
 	}
 
-	ipRegex := regexp.MustCompile(`^(((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)(\.|$)){4})`)
 	defaultRoutes := make([]gatewayEntry, 0, 2)
 	lines := strings.Split(string(output), "\n")
 	sep := 0
+	var sectionTitle string
 	for idx, line := range lines {
+		if sep == 2 && !strings.HasPrefix(line, "=======") {
+			if trimmed := strings.TrimSpace(line); trimmed != "" {
+				sectionTitle = trimmed
+			}
+		}
 		if sep == 3 {
+			if strings.Contains(sectionTitle, "IPv6") && !strings.Contains(sectionTitle, "IPv4") {
+				return nil, &ErrNoGateway{}
+			}
 			// We just entered the 2nd section containing "Active Routes:"
 			if len(lines) <= idx+2 {
 				return nil, &ErrNoGateway{}
@@ -147,30 +160,12 @@ func parseToWindowsRouteStruct(output []byte) ([]windowsRouteStruct, error) {
 				// End of routes
 				break
 			}
-			fields := strings.Fields(inputLine)
-			// Some Windows commands are localized, so we need to handle the fields in a logical way.
-			// Basically, fields that start with a number will be treated as-is, but consecutive fields
-			// that start with a letter will be combined into a single field.
-			{
-				var logicalFields []string
-				for f := 0; f < len(fields); f++ {
-					field := fields[f]
-					if len(field) > 0 && unicode.IsLetter(rune(field[0])) {
-						for f+1 < len(fields) {
-							nextField := fields[f+1]
-							if len(nextField) > 0 && unicode.IsLetter(rune(nextField[0])) {
-								field += " " + nextField
-								f++
-							} else {
-								break
-							}
-						}
-					}
-					logicalFields = append(logicalFields, field)
-				}
-				fields = logicalFields
+			// Real Windows prints "Active Routes:\n  None\nPersistent Routes:" when empty.
+			if strings.HasSuffix(strings.TrimSpace(inputLine), ":") && !strings.HasPrefix(lines[idx+1], "=======") {
+				break
 			}
-			if len(fields) < 5 || !ipRegex.MatchString(fields[0]) {
+			fields := strings.Fields(inputLine)
+			if len(fields) < 5 || !isIPv4(fields[0]) || !isIPv4(fields[1]) {
 				return nil, &ErrCantParse{}
 			}
 
@@ -179,16 +174,22 @@ func parseToWindowsRouteStruct(output []byte) ([]windowsRouteStruct, error) {
 				// so we are done
 				break
 			}
+			if fields[1] != "0.0.0.0" {
+				continue
+			}
 
-			metric, err := strconv.Atoi(fields[4])
-
+			// Destination, netmask, interface, and metric are each a single token;
+			// localized "On-link" gateways can span multiple tokens in any encoding.
+			gateway := strings.Join(fields[2:len(fields)-2], " ")
+			iface := fields[len(fields)-2]
+			metric, err := strconv.Atoi(fields[len(fields)-1])
 			if err != nil {
 				return nil, err
 			}
 
 			defaultRoutes = append(defaultRoutes, gatewayEntry{
-				gateway: fields[2],
-				iface:   fields[3],
+				gateway: gateway,
+				iface:   iface,
 				metric:  metric,
 			})
 		}
@@ -207,9 +208,9 @@ func parseToWindowsRouteStruct(output []byte) ([]windowsRouteStruct, error) {
 		return nil, &ErrNoGateway{}
 	}
 
-	slices.SortFunc(defaultRoutes,
+	slices.SortStableFunc(defaultRoutes,
 		func(a, b gatewayEntry) int {
-			return a.metric - b.metric
+			return cmp.Compare(a.metric, b.metric)
 		})
 
 	result := make([]windowsRouteStruct, 0, len(defaultRoutes))
@@ -218,9 +219,6 @@ func parseToWindowsRouteStruct(output []byte) ([]windowsRouteStruct, error) {
 			Gateway:   defaultRoute.gateway,
 			Interface: defaultRoute.iface,
 		})
-	}
-	if len(result) == 0 {
-		return nil, &ErrNoGateway{}
 	}
 	return result, nil
 }
@@ -238,10 +236,14 @@ func parseToLinuxRouteStructs(output []byte) ([]linuxRouteStruct, error) {
 	// eno1    00000000    C900A8C0    0003    0   0   100 00000000    0   00
 	// eno1    0000A8C0    00000000    0001    0   0   100 00FFFFFF    0   00
 	const (
-		sep              = "\t" // field separator
-		destinationField = 1    // field containing hex destination address
-		gatewayField     = 2    // field containing hex gateway address
-		maskField        = 7    // field containing hex mask
+		sep              = "\t"   // field separator
+		destinationField = 1      // field containing hex destination address
+		gatewayField     = 2      // field containing hex gateway address
+		flagsField       = 3      // field containing hex route flags
+		metricField      = 6      // field containing decimal route metric
+		maskField        = 7      // field containing hex mask
+		rtfUp            = 0x0001 // RTF_UP
+		rtfReject        = 0x0200 // RTF_REJECT
 	)
 	scanner := bufio.NewScanner(bytes.NewReader(output))
 
@@ -268,14 +270,35 @@ func parseToLinuxRouteStructs(output []byte) ([]linuxRouteStruct, error) {
 			continue
 		}
 
+		// Skip wildcard/unreachable routes and routes that are down or rejected.
+		if tokens[0] == "*" {
+			continue
+		}
+		flags, err := strconv.ParseUint(tokens[flagsField], 16, 32)
+		if err != nil || flags&rtfUp == 0 || flags&rtfReject != 0 {
+			continue
+		}
+
+		metric, err := strconv.ParseUint(tokens[metricField], 10, 64)
+		if err != nil {
+			continue
+		}
+
 		result = append(result, linuxRouteStruct{
 			Iface:   tokens[0],
-			Gateway: tokens[2],
+			Gateway: tokens[gatewayField],
+			metric:  metric,
 		})
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
 	}
 	if len(result) == 0 {
 		return nil, &ErrNoGateway{}
 	}
+	slices.SortStableFunc(result, func(a, b linuxRouteStruct) int {
+		return cmp.Compare(a.metric, b.metric)
+	})
 	return result, nil
 }
 
@@ -285,17 +308,19 @@ func parseWindowsGatewayIPs(output []byte) ([]net.IP, error) {
 		return nil, err
 	}
 
+	seen := make(map[string]bool, len(parsedOutputs))
 	result := make([]net.IP, 0, len(parsedOutputs))
 	for _, parsedOutput := range parsedOutputs {
-		// Skip "On-link" gateways (these will start with a letter; not all languages will print "On-link").
-		if len(parsedOutput.Gateway) > 0 && unicode.IsLetter(rune(parsedOutput.Gateway[0])) {
+		// Skip "On-link" (localized text) and non-IPv4 gateways.
+		ip := net.ParseIP(parsedOutput.Gateway)
+		if ip == nil || ip.To4() == nil {
 			continue
 		}
-		ip := net.ParseIP(parsedOutput.Gateway)
-		if ip == nil {
-			return nil, &ErrCantParse{}
+		key := ip.String()
+		if !seen[key] {
+			seen[key] = true
+			result = append(result, ip)
 		}
-		result = append(result, ip)
 	}
 	if len(result) == 0 {
 		return nil, &ErrNoGateway{}
@@ -311,16 +336,30 @@ func parseWindowsInterfaceIP(output []byte) ([]net.IP, error) {
 
 	result := make([]net.IP, 0, len(parsedOutputs))
 	for _, parsedOutput := range parsedOutputs {
+		// Skip "On-link" gateways to stay consistent with parseWindowsGatewayIPs.
+		gw := net.ParseIP(parsedOutput.Gateway)
+		if gw == nil || gw.To4() == nil {
+			continue
+		}
 		ip := net.ParseIP(parsedOutput.Interface)
 		if ip == nil {
 			return nil, &ErrCantParse{}
 		}
 		result = append(result, ip)
 	}
+	if len(result) == 0 {
+		return nil, &ErrNoGateway{}
+	}
 	return result, nil
 }
 
-func parseWindowsIPv6GatewayIPs(output []byte) ([]net.IP, error) {
+type windowsIPv6Route struct {
+	ifIndex int
+	metric  int
+	gateway net.IP
+}
+
+func parseWindowsIPv6Routes(output []byte) ([]windowsIPv6Route, error) {
 	// Windows IPv6 route table format (from 'route print -6'):
 	//
 	// ===========================================================================
@@ -331,156 +370,124 @@ func parseWindowsIPv6GatewayIPs(output []byte) ([]net.IP, error) {
 	//  12    281  ::/0                    fe80::1
 	//  12    281  ::1/128                 On-link
 	// ===========================================================================
-
+	//
+	// Section headings are localized, so locate the last non-dotted "IPv6"
+	// table title immediately followed by a "====" separator and read only its
+	// first colon-terminated subsection (Active Routes). Parse numeric route
+	// rows before checking trailing colons so gateways ending in "::" are not
+	// mistaken for subsection headings.
 	lines := strings.Split(string(output), "\n")
-	inActiveRoutes := false
-	seen := make(map[string]bool)
-	var result []net.IP
+	sawIPv6 := false
+	inIPv6 := false
+	ipv6Sep := 0
+	subsections := 0
+	var routes []windowsIPv6Route
 
-	for _, line := range lines {
+	for i, line := range lines {
 		line = strings.TrimSpace(line)
 
-		if strings.HasPrefix(line, "Active Routes:") || strings.HasPrefix(line, "Rutas activas:") {
-			inActiveRoutes = true
+		if !strings.Contains(line, "...") && strings.Contains(line, "IPv6") && i+1 < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[i+1]), "====") {
+			sawIPv6 = true
+			inIPv6 = true
+			ipv6Sep = 0
+			subsections = 0
+			routes = nil
 			continue
 		}
 
-		if !inActiveRoutes {
+		if !inIPv6 {
 			continue
 		}
 
-		// End of active routes section
-		if strings.HasPrefix(line, "====") || strings.HasPrefix(line, "Persistent") || strings.HasPrefix(line, "Rutas persistentes") || line == "" {
-			if len(result) > 0 {
-				break
+		if strings.HasPrefix(line, "====") {
+			ipv6Sep++
+			if ipv6Sep >= 2 {
+				inIPv6 = false
 			}
 			continue
 		}
 
-		// Skip column header line
-		if strings.HasPrefix(line, "If") {
+		if ipv6Sep != 1 {
 			continue
 		}
 
 		fields := strings.Fields(line)
-		if len(fields) < 4 {
-			continue
+		if len(fields) >= 4 {
+			if ifIndex, err1 := strconv.Atoi(fields[0]); err1 == nil {
+				if metric, err2 := strconv.Atoi(fields[1]); err2 == nil {
+					if fields[2] == "::/0" {
+						// Strip any IPv6 zone ID suffix and skip "On-link" or non-IPv6/unspecified gateways.
+						gatewayStr, _, _ := strings.Cut(fields[3], "%")
+						ip := net.ParseIP(gatewayStr)
+						if ip != nil && ip.To4() == nil && !ip.IsUnspecified() {
+							routes = append(routes, windowsIPv6Route{
+								ifIndex: ifIndex,
+								metric:  metric,
+								gateway: ip,
+							})
+						}
+					}
+					continue
+				}
+			}
 		}
 
-		// Fields: If, Metric, Network Destination, Gateway
-		dest := fields[2]
-		gateway := fields[3]
-
-		// Look for default route ::/0
-		if dest != "::/0" {
+		if strings.HasSuffix(line, ":") || strings.HasSuffix(line, "：") {
+			subsections++
+			if subsections >= 2 {
+				// Entered Persistent Routes without an intervening separator.
+				inIPv6 = false
+			}
 			continue
-		}
-
-		// Skip "On-link" or other text gateways
-		ip := net.ParseIP(gateway)
-		if ip == nil {
-			continue
-		}
-
-		key := ip.String()
-		if !seen[key] {
-			seen[key] = true
-			result = append(result, ip)
 		}
 	}
 
-	if len(result) == 0 {
+	if !sawIPv6 {
+		return nil, &ErrCantParse{}
+	}
+	if len(routes) == 0 {
 		return nil, &ErrNoGateway{}
+	}
+
+	slices.SortStableFunc(routes, func(a, b windowsIPv6Route) int {
+		return cmp.Compare(a.metric, b.metric)
+	})
+	return routes, nil
+}
+
+func parseWindowsIPv6GatewayIPs(output []byte) ([]net.IP, error) {
+	routes, err := parseWindowsIPv6Routes(output)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]bool, len(routes))
+	result := make([]net.IP, 0, len(routes))
+	for _, r := range routes {
+		key := r.gateway.String()
+		if !seen[key] {
+			seen[key] = true
+			result = append(result, r.gateway)
+		}
 	}
 	return result, nil
 }
 
 func parseWindowsIPv6InterfaceIP(output []byte) (net.IP, error) {
-	return parseWindowsIPv6InterfaceIPImpl(output, &intefaceGetterImpl{})
+	return parseWindowsIPv6InterfaceIPImpl(output, &interfaceGetterImpl{})
 }
 
 func parseWindowsIPv6InterfaceIPImpl(output []byte, ifaceGetter interfaceGetter) (net.IP, error) {
-	// Parse the Windows IPv6 route table to find the interface index
-	// for the default route (::/0), then resolve it to an IPv6 address.
-	lines := strings.Split(string(output), "\n")
-	inActiveRoutes := false
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-
-		if strings.HasPrefix(line, "Active Routes:") || strings.HasPrefix(line, "Rutas activas:") {
-			inActiveRoutes = true
-			continue
-		}
-
-		if !inActiveRoutes {
-			continue
-		}
-
-		if strings.HasPrefix(line, "====") || strings.HasPrefix(line, "Persistent") || strings.HasPrefix(line, "Rutas persistentes") || line == "" {
-			continue
-		}
-
-		if strings.HasPrefix(line, "If") {
-			continue
-		}
-
-		fields := strings.Fields(line)
-		if len(fields) < 4 {
-			continue
-		}
-
-		// Fields: If, Metric, Network Destination, Gateway
-		ifIndex := fields[0]
-		dest := fields[2]
-
-		if dest != "::/0" {
-			continue
-		}
-
-		// Parse the interface index
-		idx, err := strconv.Atoi(ifIndex)
-		if err != nil {
-			continue
-		}
-
-		// Look up the interface by index
-		iface, err := ifaceGetter.InterfaceByIndex(idx)
-		if err != nil {
-			return nil, err
-		}
-
-		addrs, err := ifaceGetter.Addrs(iface)
-		if err != nil {
-			return nil, err
-		}
-
-		// Find an IPv6 address on this interface, preferring global over link-local
-		var linkLocal net.IP
-		for _, addr := range addrs {
-			ipnet, ok := addr.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			if ipnet.IP.To4() != nil {
-				continue
-			}
-			ip := ipnet.IP.To16()
-			if ip == nil {
-				continue
-			}
-			if !ip.IsLinkLocalUnicast() {
-				return ip, nil
-			}
-			if linkLocal == nil {
-				linkLocal = ip
-			}
-		}
-		if linkLocal != nil {
-			return linkLocal, nil
-		}
+	routes, err := parseWindowsIPv6Routes(output)
+	if err != nil {
+		return nil, err
 	}
 
+	for _, r := range routes {
+		if r.ifIndex > 0 {
+			return getInterfaceIP6ByIndex(r.ifIndex, ifaceGetter)
+		}
+	}
 	return nil, &ErrNoGateway{}
 }
 
@@ -490,6 +497,7 @@ func parseLinuxGatewayIPs(output []byte) ([]net.IP, error) {
 		return nil, err
 	}
 
+	seen := make(map[string]bool, len(parsedStructs))
 	result := make([]net.IP, 0, len(parsedStructs))
 	for _, parsedStruct := range parsedStructs {
 		// cast hex address to uint32
@@ -501,17 +509,21 @@ func parseLinuxGatewayIPs(output []byte) ([]net.IP, error) {
 				err,
 			)
 		}
-		// make net.IP address from uint32
+		// Linux prints __be32 with %08X in host byte order.
 		ipd32 := make(net.IP, 4)
-		binary.LittleEndian.PutUint32(ipd32, uint32(d))
-		result = append(result, ipd32)
+		binary.NativeEndian.PutUint32(ipd32, uint32(d))
+		key := ipd32.String()
+		if !seen[key] {
+			seen[key] = true
+			result = append(result, ipd32)
+		}
 	}
 	return result, nil
 }
 
 func parseLinuxInterfaceIP(output []byte) (net.IP, error) {
 	// Return the first IPv4 address we encounter.
-	return parseLinuxInterfaceIPImpl(output, &intefaceGetterImpl{})
+	return parseLinuxInterfaceIPImpl(output, &interfaceGetterImpl{})
 }
 
 func parseLinuxInterfaceIPImpl(output []byte, ifaceGetter interfaceGetter) (net.IP, error) {
@@ -531,6 +543,8 @@ type linuxIPv6RouteStruct struct {
 
 	// 32-character hex string representing 128-bit IPv6 address
 	Gateway string
+
+	metric uint64
 }
 
 func parseToLinuxIPv6RouteStructs(output []byte) ([]linuxIPv6RouteStruct, error) {
@@ -540,13 +554,18 @@ func parseToLinuxIPv6RouteStructs(output []byte) ([]linuxIPv6RouteStruct, error)
 	// 00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000242acfffe110003 00000064 00000000 00000000 00000003 eth0
 	//
 	// Fields are space-separated. All hex values.
-	// The default route has destination all zeros with prefix length 00.
+	// The default route has destination and source prefix lengths of 00.
 	const (
-		destinationField    = 0
+		destinationField     = 0
 		destinationPrefField = 1
-		gatewayField        = 4
-		ifaceField          = 9
-		allZeros            = "00000000000000000000000000000000"
+		srcPrefField         = 3
+		gatewayField         = 4
+		metricField          = 5
+		flagsField           = 8
+		ifaceField           = 9
+		allZeros             = "00000000000000000000000000000000"
+		rtfUp                = 0x0001
+		rtfReject            = 0x0200
 	)
 	scanner := bufio.NewScanner(bytes.NewReader(output))
 
@@ -558,8 +577,8 @@ func parseToLinuxIPv6RouteStructs(output []byte) ([]linuxIPv6RouteStruct, error)
 			continue
 		}
 
-		// Default route: destination is all zeros, prefix length is 00
-		if fields[destinationField] != allZeros || fields[destinationPrefField] != "00" {
+		// Default route: destination is all zeros, destination and source prefix lengths are 00
+		if fields[destinationField] != allZeros || fields[destinationPrefField] != "00" || fields[srcPrefField] != "00" {
 			continue
 		}
 
@@ -568,14 +587,31 @@ func parseToLinuxIPv6RouteStructs(output []byte) ([]linuxIPv6RouteStruct, error)
 			continue
 		}
 
+		flags, err := strconv.ParseUint(fields[flagsField], 16, 32)
+		if err != nil || flags&rtfUp == 0 || flags&rtfReject != 0 {
+			continue
+		}
+
+		metric, err := strconv.ParseUint(fields[metricField], 16, 64)
+		if err != nil {
+			continue
+		}
+
 		result = append(result, linuxIPv6RouteStruct{
 			Iface:   fields[ifaceField],
 			Gateway: fields[gatewayField],
+			metric:  metric,
 		})
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
 	}
 	if len(result) == 0 {
 		return nil, &ErrNoGateway{}
 	}
+	slices.SortStableFunc(result, func(a, b linuxIPv6RouteStruct) int {
+		return cmp.Compare(a.metric, b.metric)
+	})
 	return result, nil
 }
 
@@ -613,7 +649,7 @@ func parseLinuxIPv6GatewayIPs(output []byte) ([]net.IP, error) {
 }
 
 func parseLinuxIPv6InterfaceIP(output []byte) (net.IP, error) {
-	return parseLinuxIPv6InterfaceIPImpl(output, &intefaceGetterImpl{})
+	return parseLinuxIPv6InterfaceIPImpl(output, &interfaceGetterImpl{})
 }
 
 func parseLinuxIPv6InterfaceIPImpl(output []byte, ifaceGetter interfaceGetter) (net.IP, error) {
@@ -627,17 +663,27 @@ func parseLinuxIPv6InterfaceIPImpl(output []byte, ifaceGetter interfaceGetter) (
 
 func parseUnixInterfaceIP(output []byte) (net.IP, error) {
 	// Return the first IPv4 address we encounter.
-	return parseUnixInterfaceIPImpl(output, &intefaceGetterImpl{})
+	return parseUnixInterfaceIPImpl(output, &interfaceGetterImpl{})
 }
 
 func parseUnixInterfaceIPImpl(output []byte, ifaceGetter interfaceGetter) (net.IP, error) {
-	// Mockable implemenation
 	parsedStructs, err := parseNetstatToRouteStruct(output)
 	if err != nil {
 		return nil, err
 	}
 
-	return getInterfaceIP4(parsedStructs[0].Iface, ifaceGetter)
+	for _, s := range parsedStructs {
+		if s.Iface == "" {
+			continue
+		}
+		// Reject IPv6 gateways (e.g. IPv6-only Solaris output) while keeping
+		// non-IP placeholder gateways tolerated by existing tests.
+		if ip := net.ParseIP(s.Gateway); ip != nil && ip.To4() == nil {
+			continue
+		}
+		return getInterfaceIP4(s.Iface, ifaceGetter)
+	}
+	return nil, &ErrNoGateway{}
 }
 
 func getInterfaceIP4(name string, ifaceGetter interfaceGetter) (net.IP, error) {
@@ -683,14 +729,12 @@ func findInterfaceIP4(iface *net.Interface, label any, ifaceGetter interfaceGett
 	return nil, fmt.Errorf("no IPv4 address found for interface %v", label)
 }
 
-func parseUnixInterfaceIPv6(output []byte) (net.IP, error) {
-	// Return the first IPv6 address we encounter.
-	return parseUnixInterfaceIPv6Impl(output, &intefaceGetterImpl{})
-}
-
 func parseUnixInterfaceIPv6Impl(output []byte, ifaceGetter interfaceGetter) (net.IP, error) {
-	// Mockable implementation
-	parsedStructs, err := parseNetstatToRouteStruct(output)
+	idx := bytes.Index(output, []byte("Internet6:"))
+	if idx == -1 {
+		return nil, &ErrNoGateway{}
+	}
+	parsedStructs, err := parseNetstatToRouteStruct(output[idx:])
 	if err != nil {
 		return nil, err
 	}
@@ -742,7 +786,7 @@ func findInterfaceIP6(iface *net.Interface, label any, ifaceGetter interfaceGett
 		if ip == nil {
 			continue
 		}
-		if !ip.IsLinkLocalUnicast() {
+		if ip.IsGlobalUnicast() {
 			return ip, nil
 		}
 		if linkLocal == nil {
@@ -765,13 +809,24 @@ func parseUnixGatewayIPs(output []byte) ([]net.IP, error) {
 		return nil, err
 	}
 
+	seen := make(map[string]bool, len(parsedStructs))
 	result := make([]net.IP, 0, len(parsedStructs))
 	for _, parsedStruct := range parsedStructs {
 		ip := net.ParseIP(parsedStruct.Gateway)
 		if ip == nil {
 			return nil, &ErrCantParse{}
 		}
-		result = append(result, ip)
+		if ip.To4() == nil {
+			continue
+		}
+		key := ip.String()
+		if !seen[key] {
+			seen[key] = true
+			result = append(result, ip)
+		}
+	}
+	if len(result) == 0 {
+		return nil, &ErrNoGateway{}
 	}
 	return result, nil
 }
@@ -785,33 +840,51 @@ func parseNetstatToRouteStruct(output []byte) ([]unixRouteStruct, error) {
 		return nil, &ErrCantParse{}
 	}
 
+	dstIdx := nsFields[ns_destination]
+	flagsIdx := nsFields[ns_flags]
+	gwIdx := nsFields[ns_gateway]
+	ifaceIdx := nsFields[ns_netif]
+	minFields := max(3, dstIdx+1, flagsIdx+1, gwIdx+1)
+
 	outputLines := strings.Split(string(output), "\n")
 
 	var result []unixRouteStruct
+	sawEntry := false
 	for lineNo, line := range outputLines {
 		if lineNo <= startLine || strings.Contains(line, "-----") {
 			// Skip until past column headers and heading underlines (solaris)
 			continue
 		}
 
-		fields := strings.Fields(line)
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			if sawEntry {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "Internet") || strings.HasPrefix(trimmed, "Routing Table:") {
+			break
+		}
 
-		if len(fields) < 4 {
-			// past route entries (got to end or blank line prior to ip6 entries)
+		fields := strings.Fields(trimmed)
+		if len(fields) < minFields {
 			if len(result) > 0 {
 				break
 			}
 			continue
 		}
+		sawEntry = true
 
-		if fields[nsFields[ns_destination]] == "default" && flagsContain(fields[nsFields[ns_flags]], "U", "G") {
+		flags := fields[flagsIdx]
+		if fields[dstIdx] == "default" && flagsContain(flags, "U", "G") && !flagsContain(flags, "R") && !flagsContain(flags, "B") {
 			iface := ""
-			if ifaceIdx := nsFields[ns_netif]; ifaceIdx < len(fields) {
-				iface = fields[nsFields[ns_netif]]
+			if ifaceIdx < len(fields) {
+				iface = fields[ifaceIdx]
 			}
 			result = append(result, unixRouteStruct{
 				Iface:   iface,
-				Gateway: fields[nsFields[ns_gateway]],
+				Gateway: fields[gwIdx],
 			})
 		}
 	}
@@ -824,19 +897,26 @@ func parseNetstatToRouteStruct(output []byte) ([]unixRouteStruct, error) {
 func parseSolarisIPv6GatewayIPs(output []byte) ([]net.IP, error) {
 	// Solaris netstat -rn output has a section "Routing Table: IPv6"
 	idx := bytes.Index(output, []byte("Routing Table: IPv6"))
-	if idx != -1 {
-		output = output[idx:]
+	if idx == -1 {
+		return nil, &ErrNoGateway{}
 	}
+	output = output[idx:]
 
 	parsedStructs, err := parseNetstatToRouteStruct(output)
 	if err != nil {
 		return nil, err
 	}
 
+	seen := make(map[string]bool, len(parsedStructs))
 	result := make([]net.IP, 0, len(parsedStructs))
 	for _, parsedStruct := range parsedStructs {
 		ip := net.ParseIP(parsedStruct.Gateway)
-		if ip != nil {
+		if ip == nil || ip.To4() != nil || ip.IsUnspecified() {
+			continue
+		}
+		key := ip.String()
+		if !seen[key] {
+			seen[key] = true
 			result = append(result, ip)
 		}
 	}
@@ -847,21 +927,32 @@ func parseSolarisIPv6GatewayIPs(output []byte) ([]net.IP, error) {
 }
 
 func parseSolarisIPv6InterfaceIP(output []byte) (net.IP, error) {
-	return parseSolarisIPv6InterfaceIPImpl(output, &intefaceGetterImpl{})
+	return parseSolarisIPv6InterfaceIPImpl(output, &interfaceGetterImpl{})
 }
 
 func parseSolarisIPv6InterfaceIPImpl(output []byte, ifaceGetter interfaceGetter) (net.IP, error) {
 	idx := bytes.Index(output, []byte("Routing Table: IPv6"))
-	if idx != -1 {
-		output = output[idx:]
+	if idx == -1 {
+		return nil, &ErrNoGateway{}
 	}
+	output = output[idx:]
 
 	parsedStructs, err := parseNetstatToRouteStruct(output)
 	if err != nil {
 		return nil, err
 	}
 
-	return getInterfaceIP6(parsedStructs[0].Iface, ifaceGetter)
+	for _, s := range parsedStructs {
+		if s.Iface == "" {
+			continue
+		}
+		ip := net.ParseIP(s.Gateway)
+		if ip == nil || ip.To4() != nil || ip.IsUnspecified() {
+			continue
+		}
+		return getInterfaceIP6(s.Iface, ifaceGetter)
+	}
+	return nil, &ErrNoGateway{}
 }
 
 // Linux Netlink UAPI constants (endian-independent wire format without unsafe).
@@ -881,8 +972,14 @@ const (
 	rtaOif        = 4
 	rtaGateway    = 5
 	rtaPriority   = 6
+	rtaMultipath  = 9
 	rtaTable      = 15
+	rtnhHdrLen    = 8
+	rtnhFDead     = 0x1
+	nlmFDumpIntr  = 0x10
 )
+
+var errDumpInterrupted = errors.New("netlink dump interrupted")
 
 type linuxNetlinkRoute struct {
 	Gateway  net.IP
@@ -912,6 +1009,10 @@ func parseLinuxNetlinkDefaultRoutes(rib []byte, family uint8) ([]linuxNetlinkRou
 	for len(b) >= nlmsgHdrLen {
 		msgLen := int(binary.NativeEndian.Uint32(b[0:4]))
 		msgType := binary.NativeEndian.Uint16(b[4:6])
+		msgFlags := binary.NativeEndian.Uint16(b[6:8])
+		if msgFlags&nlmFDumpIntr != 0 {
+			return nil, errDumpInterrupted
+		}
 		if msgLen < nlmsgHdrLen || msgLen > len(b) {
 			return nil, &ErrCantParse{}
 		}
@@ -924,6 +1025,9 @@ func parseLinuxNetlinkDefaultRoutes(rib []byte, family uint8) ([]linuxNetlinkRou
 		}
 
 		if msgType == nlmsgDone {
+			if len(data) >= 4 && int32(binary.NativeEndian.Uint32(data[0:4])) != 0 {
+				return nil, &ErrCantParse{}
+			}
 			break
 		}
 		if msgType == nlmsgError {
@@ -938,9 +1042,12 @@ func parseLinuxNetlinkDefaultRoutes(rib []byte, family uint8) ([]linuxNetlinkRou
 
 		rtFamily := data[0]
 		dstLen := data[1]
+		srcLen := data[2]
+		rtTos := data[3]
 		table := uint32(data[4])
 		rtType := data[7]
-		if rtFamily != family || dstLen != 0 || rtType != rtnUnicast {
+		rtFlags := binary.NativeEndian.Uint32(data[8:12])
+		if rtFamily != family || dstLen != 0 || srcLen != 0 || rtTos != 0 || rtType != rtnUnicast || rtFlags&rtnhFDead != 0 {
 			continue
 		}
 
@@ -949,6 +1056,7 @@ func parseLinuxNetlinkDefaultRoutes(rib []byte, family uint8) ([]linuxNetlinkRou
 			oifIndex   int
 			priority   uint32
 			nonZeroDst bool
+			mpRoutes   []linuxNetlinkRoute
 		)
 
 		ab := data[rtMsgLen:]
@@ -991,6 +1099,12 @@ func parseLinuxNetlinkDefaultRoutes(rib []byte, family uint8) ([]linuxNetlinkRou
 				if len(val) == 4 {
 					priority = binary.NativeEndian.Uint32(val)
 				}
+			case rtaMultipath:
+				hops, err := parseNetlinkMultipath(val, family, ipLen)
+				if err != nil {
+					return nil, err
+				}
+				mpRoutes = append(mpRoutes, hops...)
 			}
 		}
 		if len(ab) > 0 {
@@ -1000,15 +1114,18 @@ func parseLinuxNetlinkDefaultRoutes(rib []byte, family uint8) ([]linuxNetlinkRou
 		if table != rtTableMain || nonZeroDst {
 			continue
 		}
-		if gateway == nil || (family == nlAFInet6 && gateway.IsUnspecified()) {
-			continue
+		if gateway != nil && !(family == nlAFInet6 && gateway.IsUnspecified()) {
+			routes = append(routes, linuxNetlinkRoute{
+				Gateway:  gateway,
+				OifIndex: oifIndex,
+				Priority: priority,
+			})
+		} else if len(mpRoutes) > 0 {
+			for _, h := range mpRoutes {
+				h.Priority = priority
+				routes = append(routes, h)
+			}
 		}
-
-		routes = append(routes, linuxNetlinkRoute{
-			Gateway:  gateway,
-			OifIndex: oifIndex,
-			Priority: priority,
-		})
 	}
 	if len(b) > 0 {
 		return nil, &ErrCantParse{}
@@ -1023,6 +1140,60 @@ func parseLinuxNetlinkDefaultRoutes(rib []byte, family uint8) ([]linuxNetlinkRou
 	})
 
 	return routes, nil
+}
+
+func parseNetlinkMultipath(b []byte, family uint8, ipLen int) ([]linuxNetlinkRoute, error) {
+	var hops []linuxNetlinkRoute
+	for len(b) >= rtnhHdrLen {
+		rtnhLen := int(binary.NativeEndian.Uint16(b[0:2]))
+		rtnhFlags := b[2]
+		rtnhIfindex := int(int32(binary.NativeEndian.Uint32(b[4:8])))
+		if rtnhLen < rtnhHdrLen || rtnhLen > len(b) {
+			return nil, &ErrCantParse{}
+		}
+		ab := b[rtnhHdrLen:rtnhLen]
+		aligned := nlAlign4(rtnhLen)
+		if aligned >= len(b) {
+			b = nil
+		} else {
+			b = b[aligned:]
+		}
+		if rtnhFlags&rtnhFDead != 0 {
+			continue
+		}
+		var gw net.IP
+		for len(ab) >= rtAttrHdrLen {
+			attrLen := int(binary.NativeEndian.Uint16(ab[0:2]))
+			attrType := binary.NativeEndian.Uint16(ab[2:4]) & 0x3fff
+			if attrLen < rtAttrHdrLen || attrLen > len(ab) {
+				return nil, &ErrCantParse{}
+			}
+			val := ab[rtAttrHdrLen:attrLen]
+			aAligned := nlAlign4(attrLen)
+			if aAligned >= len(ab) {
+				ab = nil
+			} else {
+				ab = ab[aAligned:]
+			}
+			if attrType == rtaGateway && len(val) == ipLen {
+				gw = make(net.IP, ipLen)
+				copy(gw, val)
+			}
+		}
+		if len(ab) > 0 {
+			return nil, &ErrCantParse{}
+		}
+		if gw != nil && !(family == nlAFInet6 && gw.IsUnspecified()) {
+			hops = append(hops, linuxNetlinkRoute{
+				Gateway:  gw,
+				OifIndex: rtnhIfindex,
+			})
+		}
+	}
+	if len(b) > 0 {
+		return nil, &ErrCantParse{}
+	}
+	return hops, nil
 }
 
 func parseLinuxNetlinkGatewayIPsByFamily(rib []byte, family uint8) ([]net.IP, error) {
@@ -1052,7 +1223,7 @@ func parseLinuxNetlinkIPv6GatewayIPs(rib []byte) ([]net.IP, error) {
 }
 
 func parseLinuxNetlinkInterfaceIP(rib []byte) (net.IP, error) {
-	return parseLinuxNetlinkInterfaceIPImpl(rib, &intefaceGetterImpl{})
+	return parseLinuxNetlinkInterfaceIPImpl(rib, &interfaceGetterImpl{})
 }
 
 func parseLinuxNetlinkInterfaceIPImpl(rib []byte, ifaceGetter interfaceGetter) (net.IP, error) {
@@ -1069,7 +1240,7 @@ func parseLinuxNetlinkInterfaceIPImpl(rib []byte, ifaceGetter interfaceGetter) (
 }
 
 func parseLinuxNetlinkIPv6InterfaceIP(rib []byte) (net.IP, error) {
-	return parseLinuxNetlinkIPv6InterfaceIPImpl(rib, &intefaceGetterImpl{})
+	return parseLinuxNetlinkIPv6InterfaceIPImpl(rib, &interfaceGetterImpl{})
 }
 
 func parseLinuxNetlinkIPv6InterfaceIPImpl(rib []byte, ifaceGetter interfaceGetter) (net.IP, error) {
@@ -1084,4 +1255,3 @@ func parseLinuxNetlinkIPv6InterfaceIPImpl(rib []byte, ifaceGetter interfaceGette
 	}
 	return nil, &ErrNoGateway{}
 }
-

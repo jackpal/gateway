@@ -61,8 +61,8 @@ func TestParseWindows(t *testing.T) {
 		testGatewayAddress(t, testcases, parseWindowsGatewayIPs)
 	})
 
-	// Note that even if the value in the gateway column is rubbish like "foo"
-	// the interface name can still be looked up if the dest is 0.0.0.0
+	// Non-IP gateways (such as localized "On-link" or "foo") are skipped to stay
+	// consistent with parseWindowsGatewayIPs.
 	interfaceTestCases := []ipTestCase{
 		{windows, true, "10.88.88.149", nil},
 		{windowsLocalized, true, "10.88.88.149", nil},
@@ -71,7 +71,7 @@ func TestParseWindows(t *testing.T) {
 		{windowsNoRoute, false, "", &ErrNoGateway{}},
 		{windowsNoDefaultRoute, false, "", &ErrNoGateway{}},
 		{windowsBadRoute1, false, "", &ErrCantParse{}},
-		{windowsBadRoute2, true, "10.88.88.149", nil},
+		{windowsBadRoute2, false, "", &ErrNoGateway{}},
 	}
 
 	t.Run("parseWindowsInterfaceIP", func(t *testing.T) {
@@ -185,10 +185,10 @@ func TestParseUnix(t *testing.T) {
 		{freeBSD, "ena0", true, "10.88.88.2", nil},
 		{netBSD, "ena0", true, "172.31.16.1", nil},
 		{solaris, "net0", true, "172.16.32.1", nil},
-		{solarisNoInterface, "", true, "172.16.32.1", nil},
+		{solarisNoInterface, "", false, "", &ErrNoGateway{}},
 		{randomData, "", false, "", &ErrCantParse{}},
 		{darwinNoRoute, "", false, "", &ErrNoGateway{}},
-		{darwinBadRoute, "en0", true, "192.168.1.254", &ErrCantParse{}},
+		{darwinBadRoute, "en0", true, "192.168.1.254", nil},
 		{freeBSDNoRoute, "", false, "", &ErrNoGateway{}},
 		{freeBSDBadRoute, "ena0", true, "10.88.88.2", nil},
 		{netBSDNoRoute, "", false, "", &ErrNoGateway{}},
@@ -202,22 +202,43 @@ func TestParseUnix(t *testing.T) {
 	})
 }
 
+func matchesErrorType(err, target error) bool {
+	switch target.(type) {
+	case *ErrNoGateway:
+		var e *ErrNoGateway
+		return errors.As(err, &e)
+	case *ErrCantParse:
+		var e *ErrCantParse
+		return errors.As(err, &e)
+	case *ErrNotImplemented:
+		var e *ErrNotImplemented
+		return errors.As(err, &e)
+	case *ErrInvalidRouteFileFormat:
+		var e *ErrInvalidRouteFileFormat
+		return errors.As(err, &e)
+	default:
+		return errors.Is(err, target)
+	}
+}
+
 func testGatewayAddress(t *testing.T, testcases []ipTestCase, fn func([]byte) ([]net.IP, error)) {
 	for i, tc := range testcases {
 		t.Run(tc.tableName, func(t *testing.T) {
 			nets, err := fn(routeTables[tc.tableName])
 			if tc.ok {
 				if err != nil {
-					t.Errorf("Unexpected error in test #%d: %v", i, err)
+					t.Fatalf("Unexpected error in test #%d: %v", i, err)
 				}
-				net := nets[0]
-				if net.String() != tc.ifaceIP {
-					t.Errorf("Unexpected gateway address %v != %s", net, tc.ifaceIP)
+				if len(nets) == 0 {
+					t.Fatalf("Expected non-empty gateway slice in test #%d", i)
+				}
+				gw := nets[0]
+				if gw.String() != tc.ifaceIP {
+					t.Errorf("Unexpected gateway address %v != %s", gw, tc.ifaceIP)
 				}
 			} else if err == nil {
 				t.Errorf("Unexpected nil error in test #%d", i)
-			} else if errors.Is(err, tc.expectedError) {
-				// Correct error was retured
+			} else if matchesErrorType(err, tc.expectedError) {
 				return
 			} else {
 				t.Errorf("Expected error of type %T, got %T", tc.expectedError, err)
@@ -252,15 +273,14 @@ func testInterfaceAddress(t *testing.T, testcases []ifaceTestCase, fn func([]byt
 			net, err := fn(routeTables[tc.tableName], mockGetter)
 			if tc.ok {
 				if err != nil {
-					t.Errorf("Unexpected error in test #%d: %v", i, err)
+					t.Fatalf("Unexpected error in test #%d: %v", i, err)
 				}
 				if net.String() != tc.ifaceIP {
 					t.Errorf("Unexpected interface address %v != %s", net, tc.ifaceIP)
 				}
 			} else if err == nil {
 				t.Errorf("Unexpected nil error in test #%d", i)
-			} else if errors.Is(err, tc.expectedError) {
-				// Correct error was retured
+			} else if matchesErrorType(err, tc.expectedError) {
 				return
 			} else {
 				t.Errorf("Expected error of type %T, got %T", tc.expectedError, err)
