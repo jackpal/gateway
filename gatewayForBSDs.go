@@ -15,25 +15,32 @@ func readNetstat() ([]byte, error) {
 	return routeCmd.CombinedOutput()
 }
 
-func discoverGatewaysByFamily(family int) ([]net.IP, error) {
-	rib, err := route.FetchRIB(family, syscall.NET_RT_DUMP, 0)
-	if err != nil {
-		return nil, err
+func isZeroRouteAddr(addr route.Addr) bool {
+	switch sa := addr.(type) {
+	case *route.Inet4Addr:
+		return sa.IP == [4]byte{}
+	case *route.Inet6Addr:
+		return sa.IP == [16]byte{}
+	default:
+		return false
 	}
+}
 
-	msgs, err := route.ParseRIB(syscall.NET_RT_DUMP, rib)
-	if err != nil {
-		return nil, err
-	}
-
+func filterDefaultGateways(msgs []route.Message) []net.IP {
 	seen := make(map[string]bool)
 	var result []net.IP
 	for _, m := range msgs {
 		rm, ok := m.(*route.RouteMessage)
-		if !ok {
+		if !ok || rm.Flags&syscall.RTF_GATEWAY == 0 {
 			continue
 		}
-		if len(rm.Addrs) <= syscall.RTAX_GATEWAY || rm.Addrs[syscall.RTAX_GATEWAY] == nil {
+		if len(rm.Addrs) <= syscall.RTAX_GATEWAY || rm.Addrs[syscall.RTAX_DST] == nil || rm.Addrs[syscall.RTAX_GATEWAY] == nil {
+			continue
+		}
+		if !isZeroRouteAddr(rm.Addrs[syscall.RTAX_DST]) {
+			continue
+		}
+		if len(rm.Addrs) > syscall.RTAX_NETMASK && rm.Addrs[syscall.RTAX_NETMASK] != nil && !isZeroRouteAddr(rm.Addrs[syscall.RTAX_NETMASK]) {
 			continue
 		}
 		var ip net.IP
@@ -52,6 +59,21 @@ func discoverGatewaysByFamily(family int) ([]net.IP, error) {
 			}
 		}
 	}
+	return result
+}
+
+func discoverGatewaysByFamily(family int) ([]net.IP, error) {
+	rib, err := route.FetchRIB(family, syscall.NET_RT_DUMP, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	msgs, err := route.ParseRIB(syscall.NET_RT_DUMP, rib)
+	if err != nil {
+		return nil, err
+	}
+
+	result := filterDefaultGateways(msgs)
 	if len(result) == 0 {
 		return nil, &ErrNoGateway{}
 	}
