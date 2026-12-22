@@ -79,7 +79,18 @@ func combineFallbackError(primaryErr, fallbackErr error) error {
 func discoverGatewaysOSSpecific() (ips []net.IP, err error) {
 	bytes, procErr := readRoutes()
 	if procErr == nil {
-		return parseLinuxGatewayIPs(bytes)
+		ips, err = parseLinuxGatewayIPs(bytes)
+		if err == nil {
+			return ips, nil
+		}
+		var noGW *ErrNoGateway
+		if !errors.As(err, &noGW) {
+			return nil, err
+		}
+		// /proc/net/route is readable but carries no main-table default
+		// (Android keeps the default in a per-network policy table), so
+		// consult the netlink dump before giving up.
+		procErr = err
 	}
 	ips, nlErr := queryNetlink(syscall.AF_INET, parseLinuxNetlinkGatewayIPs)
 	if nlErr != nil {
@@ -91,7 +102,17 @@ func discoverGatewaysOSSpecific() (ips []net.IP, err error) {
 func discoverGatewayInterfaceOSSpecific() (ip net.IP, err error) {
 	bytes, procErr := readRoutes()
 	if procErr == nil {
-		return parseLinuxInterfaceIP(bytes)
+		ip, err = parseLinuxInterfaceIP(bytes)
+		if err == nil {
+			return ip, nil
+		}
+		var noGW *ErrNoGateway
+		if !errors.As(err, &noGW) {
+			return nil, err
+		}
+		// See discoverGatewaysOSSpecific: the default may be a policy-table
+		// route that /proc/net/route does not show.
+		procErr = err
 	}
 	ip, nlErr := queryNetlink(syscall.AF_INET, parseLinuxNetlinkInterfaceIP)
 	if nlErr != nil {

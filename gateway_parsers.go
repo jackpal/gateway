@@ -1005,6 +1005,8 @@ func parseLinuxNetlinkDefaultRoutes(rib []byte, family uint8) ([]linuxNetlinkRou
 	}
 
 	var routes []linuxNetlinkRoute
+	var policyTable uint32
+	var policyRoutes []linuxNetlinkRoute
 	b := rib
 	for len(b) >= nlmsgHdrLen {
 		msgLen := int(binary.NativeEndian.Uint32(b[0:4]))
@@ -1111,11 +1113,13 @@ func parseLinuxNetlinkDefaultRoutes(rib []byte, family uint8) ([]linuxNetlinkRou
 			return nil, &ErrCantParse{}
 		}
 
-		if table != rtTableMain || nonZeroDst {
+		if nonZeroDst {
 			continue
 		}
+
+		var parsed []linuxNetlinkRoute
 		if gateway != nil && !(family == nlAFInet6 && gateway.IsUnspecified()) {
-			routes = append(routes, linuxNetlinkRoute{
+			parsed = append(parsed, linuxNetlinkRoute{
 				Gateway:  gateway,
 				OifIndex: oifIndex,
 				Priority: priority,
@@ -1123,14 +1127,34 @@ func parseLinuxNetlinkDefaultRoutes(rib []byte, family uint8) ([]linuxNetlinkRou
 		} else if len(mpRoutes) > 0 {
 			for _, h := range mpRoutes {
 				h.Priority = priority
-				routes = append(routes, h)
+				parsed = append(parsed, h)
 			}
+		}
+		if len(parsed) == 0 {
+			continue
+		}
+		if table == rtTableMain {
+			routes = append(routes, parsed...)
+			continue
+		}
+		// Android keeps the default route in a per-network policy table
+		// (selected by uid/fwmark rules) rather than in main. Remember the
+		// lowest-numbered non-main table as a fallback for when main has no
+		// default route at all.
+		if len(policyRoutes) == 0 || table < policyTable {
+			policyTable = table
+			policyRoutes = parsed
+		} else if table == policyTable {
+			policyRoutes = append(policyRoutes, parsed...)
 		}
 	}
 	if len(b) > 0 {
 		return nil, &ErrCantParse{}
 	}
 
+	if len(routes) == 0 {
+		routes = policyRoutes
+	}
 	if len(routes) == 0 {
 		return nil, &ErrNoGateway{}
 	}

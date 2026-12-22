@@ -435,3 +435,75 @@ func TestParseLinuxNetlinkIPv6InterfaceIP(t *testing.T) {
 		}
 	})
 }
+
+func TestParseLinuxNetlinkPolicyTableFallback(t *testing.T) {
+	t.Run("falls back to non-main policy table when main has no default", func(t *testing.T) {
+		rib := concatMsgs(
+			// main table only carries a link-scoped route, as /proc/net/route does on Android
+			buildNetlinkRouteMsg(nlAFInet, 24, rtTableMain, rtnUnicast,
+				attrBytes(rtaGateway, net.IPv4(192, 168, 1, 1).To4()),
+			),
+			// a lower-numbered policy table whose default has no gateway
+			buildNetlinkRouteMsg(nlAFInet, 0, rtTableUnspec, rtnUnicast,
+				attrUint32(rtaTable, 1002),
+			),
+			// the per-network table Android installs the default in
+			buildNetlinkRouteMsg(nlAFInet, 0, rtTableUnspec, rtnUnicast,
+				attrUint32(rtaTable, 1055),
+				attrBytes(rtaGateway, net.IPv4(192, 168, 1, 254).To4()),
+			),
+			buildNetlinkCtrlMsg(nlmsgDone),
+		)
+
+		ips, err := parseLinuxNetlinkGatewayIPs(rib)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(ips) != 1 || ips[0].String() != "192.168.1.254" {
+			t.Fatalf("got %v, want [192.168.1.254]", ips)
+		}
+	})
+
+	t.Run("main-table default still wins over policy tables", func(t *testing.T) {
+		rib := concatMsgs(
+			buildNetlinkRouteMsg(nlAFInet, 0, rtTableMain, rtnUnicast,
+				attrBytes(rtaGateway, net.IPv4(10, 0, 0, 1).To4()),
+			),
+			buildNetlinkRouteMsg(nlAFInet, 0, rtTableUnspec, rtnUnicast,
+				attrUint32(rtaTable, 1055),
+				attrBytes(rtaGateway, net.IPv4(192, 168, 1, 254).To4()),
+			),
+			buildNetlinkCtrlMsg(nlmsgDone),
+		)
+
+		ips, err := parseLinuxNetlinkGatewayIPs(rib)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(ips) != 1 || ips[0].String() != "10.0.0.1" {
+			t.Fatalf("got %v, want [10.0.0.1]", ips)
+		}
+	})
+
+	t.Run("lowest numbered policy table wins", func(t *testing.T) {
+		rib := concatMsgs(
+			buildNetlinkRouteMsg(nlAFInet, 0, rtTableUnspec, rtnUnicast,
+				attrUint32(rtaTable, 1055),
+				attrBytes(rtaGateway, net.IPv4(192, 168, 1, 254).To4()),
+			),
+			buildNetlinkRouteMsg(nlAFInet, 0, rtTableUnspec, rtnUnicast,
+				attrUint32(rtaTable, 1003),
+				attrBytes(rtaGateway, net.IPv4(10, 10, 0, 1).To4()),
+			),
+			buildNetlinkCtrlMsg(nlmsgDone),
+		)
+
+		ips, err := parseLinuxNetlinkGatewayIPs(rib)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(ips) != 1 || ips[0].String() != "10.10.0.1" {
+			t.Fatalf("got %v, want [10.10.0.1]", ips)
+		}
+	})
+}
